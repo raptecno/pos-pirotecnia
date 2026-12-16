@@ -5,16 +5,13 @@ import {
   HardDrive,
   Lock,
   Moon,
-  ShieldCheck,
-  Sparkles,
   Sun,
   User,
-  UserCheck,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 
 export function LoginScreen() {
-  const { login, quickDemoLogin, storageMode, theme, toggleTheme } = useApp();
+  const { login, storageMode, theme, toggleTheme } = useApp();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -73,54 +70,14 @@ export function LoginScreen() {
         </div>
 
         {/* Main Card */}
-        <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900/95">
-          {/* Quick Demo Access */}
-          <div className="mb-6">
-            <div className="mb-2.5 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              <Sparkles className="h-3.5 w-3.5 text-amber-500" />
-              Acceso rápido Demo
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <button
-                type="button"
-                onClick={() => quickDemoLogin('supervisor')}
-                className="group flex flex-col items-start rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-left transition hover:border-amber-500 hover:bg-amber-500/20"
-              >
-                <div className="mb-2 flex h-9 w-9 items-center justify-center rounded-xl bg-amber-500 text-slate-950 shadow-sm">
-                  <ShieldCheck className="h-5 w-5" />
-                </div>
-                <span className="text-sm font-bold text-slate-900 dark:text-white">
-                  Supervisor
-                </span>
-                <span className="text-xs text-slate-600 dark:text-slate-400">
-                  Control total · PIN 1234
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => quickDemoLogin('cajero')}
-                className="group flex flex-col items-start rounded-2xl border border-sky-500/30 bg-sky-500/10 p-3.5 text-left transition hover:border-sky-500 hover:bg-sky-500/20"
-              >
-                <div className="mb-2 flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500 text-white shadow-sm">
-                  <UserCheck className="h-5 w-5" />
-                </div>
-                <span className="text-sm font-bold text-slate-900 dark:text-white">
-                  Cajero
-                </span>
-                <span className="text-xs text-slate-600 dark:text-slate-400">
-                  Ventas y caja diaria
-                </span>
-              </button>
-            </div>
-          </div>
-
-          <div className="relative my-5 flex items-center">
-            <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-            <span className="mx-3 shrink-0 text-xs font-medium text-slate-400">
-              o ingresá con credenciales
-            </span>
-            <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
+        <div className="rounded-3xl border border-slate-200 bg-white p-7 shadow-xl dark:border-slate-800 dark:bg-slate-900/95">
+          <div className="mb-5">
+            <h2 className="text-lg font-bold text-slate-900 dark:text-white">
+              Iniciar Sesión
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Ingresá tus credenciales para acceder al mostrador.
+            </p>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
@@ -132,12 +89,15 @@ export function LoginScreen() {
                 <User className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
                   type="text"
+                  autoComplete="username"
+                  autoFocus
+                  required
                   value={username}
                   onChange={(e) => {
                     setUsername(e.target.value);
                     setError(null);
                   }}
-                  placeholder="supervisor o cajero"
+                  placeholder="Ingresá tu usuario"
                   className="w-full rounded-xl border border-slate-300 bg-slate-50 py-2.5 pl-10 pr-4 text-sm text-slate-900 outline-none focus:border-amber-500 focus:bg-white focus:ring-2 focus:ring-amber-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:bg-slate-950"
                 />
               </div>
@@ -151,12 +111,14 @@ export function LoginScreen() {
                 <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
                   type="password"
+                  autoComplete="current-password"
+                  required
                   value={password}
                   onChange={(e) => {
                     setPassword(e.target.value);
                     setError(null);
                   }}
-                  placeholder="••••"
+                  placeholder="••••••••"
                   className="w-full rounded-xl border border-slate-300 bg-slate-50 py-2.5 pl-10 pr-4 text-sm text-slate-900 outline-none focus:border-amber-500 focus:bg-white focus:ring-2 focus:ring-amber-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:bg-slate-950"
                 />
               </div>
@@ -170,16 +132,11 @@ export function LoginScreen() {
 
             <button
               type="submit"
-              className="w-full rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-amber-500/20 transition hover:from-amber-400 hover:to-orange-400"
+              className="mt-2 w-full rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 py-3 text-sm font-bold text-slate-950 shadow-lg shadow-amber-500/20 transition hover:from-amber-400 hover:to-orange-400"
             >
               Ingresar al Sistema
             </button>
           </form>
-
-          <p className="mt-4 text-center text-xs text-slate-500 dark:text-slate-400">
-            Credenciales demo: <code className="font-mono">supervisor / 1234</code> ·{' '}
-            <code className="font-mono">cajero / 1234</code>
-          </p>
         </div>
       </div>
     </div>

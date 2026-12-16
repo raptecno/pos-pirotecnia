@@ -63,7 +63,6 @@ interface AppContextValue {
 
   // Auth
   login: (username: string, password: string) => { ok: boolean; error?: string };
-  quickDemoLogin: (role: Role) => void;
   logout: () => void;
 
   // Supervisor PIN Modal
@@ -272,31 +271,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       void syncAuditLogToSupabase(log);
       notify('success', `Bienvenido/a, ${user.fullName}`);
       return { ok: true };
-    },
-    [db, persistDb, notify]
-  );
-
-  const quickDemoLogin = useCallback(
-    (role: Role) => {
-      const user = db.users.find((u) => u.role === role && u.active);
-      if (!user) {
-        notify('error', `No hay usuario activo con rol ${role}.`);
-        return;
-      }
-      setCurrentUserId(user.id);
-      sessionStorage.setItem(USER_STORAGE_KEY, user.id);
-
-      const log = createAuditEntry({
-        action: 'login',
-        executedBy: user,
-        entityType: 'user',
-        entityId: user.id,
-        details: `Acceso rápido Demo como ${user.role.toUpperCase()} (${user.fullName}).`,
-      });
-      const next: AppDatabase = { ...db, auditLogs: [log, ...db.auditLogs] };
-      persistDb(next);
-      void syncAuditLogToSupabase(log);
-      notify('info', `Sesión iniciada: ${user.fullName} (${role === 'supervisor' ? 'Supervisor' : 'Cajero'})`);
     },
     [db, persistDb, notify]
   );
@@ -1117,7 +1091,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     dismissToast,
     notify,
     login,
-    quickDemoLogin,
     logout,
     pendingAuthRequest,
     requestSupervisorAuth,

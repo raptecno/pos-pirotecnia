@@ -75,9 +75,6 @@ export function SupervisorPinModal() {
                 className="w-full rounded-xl border border-slate-300 bg-white py-2.5 pl-10 pr-4 text-base font-mono tracking-widest text-slate-900 outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
               />
             </div>
-            <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-              PIN Demo de Supervisor: <code className="rounded bg-slate-200 px-1.5 py-0.5 font-mono font-bold text-slate-800 dark:bg-slate-800 dark:text-amber-400">1234</code>
-            </p>
           </div>
 
           {error && (
