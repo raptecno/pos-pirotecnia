@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { supabase } from '../lib/supabase';
 import {
   buildSaleItemsFromCart,
   computeCartBaseUnitConsumption,
@@ -67,6 +68,7 @@ interface AppContextValue {
   db: AppDatabase;
   loading: boolean;
   syncing: boolean;
+  realtimeConnected: boolean;
   storageMode: 'local' | 'supabase';
   theme: 'dark' | 'light';
   toggleTheme: () => void;
@@ -178,6 +180,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [db, setDb] = useState<AppDatabase>(() => createEmptyDatabase());
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [authUserProfile, setAuthUserProfile] = useState<UserProfile | null>(null);
   const [localUserId, setLocalUserId] = useState<string | null>(() =>
     sessionStorage.getItem(USER_STORAGE_KEY)
@@ -266,14 +269,58 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [storageMode, notify]
   );
 
-  // Auto-sync when returning to the browser tab in Supabase mode
+  // Auto-sync when returning to the browser tab + Supabase Realtime WebSocket live updates
   useEffect(() => {
-    if (storageMode !== 'supabase' || !authUserProfile) return;
+    if (storageMode !== 'supabase' || !authUserProfile || !supabase) {
+      setRealtimeConnected(false);
+      return;
+    }
+
+    let debounceTimer: number | null = null;
+    const scheduleSync = () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void syncFromCloud(true);
+      }, 350);
+    };
+
     const onFocus = () => {
       void syncFromCloud(true);
     };
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
+
+    const client = supabase;
+    const watchedTables = [
+      'products',
+      'combos',
+      'combo_items',
+      'sales',
+      'cash_sessions',
+      'cash_movements',
+      'stock_movements',
+      'audit_logs',
+      'profiles',
+    ];
+
+    let channel = client.channel('piropos-live-sync');
+    for (const table of watchedTables) {
+      channel = channel.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table },
+        scheduleSync
+      );
+    }
+
+    channel.subscribe((status) => {
+      setRealtimeConnected(status === 'SUBSCRIBED');
+    });
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      setRealtimeConnected(false);
+      void client.removeChannel(channel);
+    };
   }, [storageMode, authUserProfile, syncFromCloud]);
 
   const persistDb = useCallback(
@@ -1247,6 +1294,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     db,
     loading,
     syncing,
+    realtimeConnected,
     storageMode,
     theme,
     toggleTheme,

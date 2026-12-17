@@ -9,7 +9,6 @@ import {
   Moon,
   Package,
   Receipt,
-  RefreshCw,
   ShieldCheck,
   ShoppingCart,
   Sun,
@@ -50,12 +49,11 @@ export function App() {
   const {
     currentUser,
     loading,
-    syncing,
+    realtimeConnected,
     storageMode,
     theme,
     toggleTheme,
     logout,
-    syncFromCloud,
     activeCashSession,
     lowStockProducts,
   } = useApp();
@@ -149,19 +147,31 @@ export function App() {
 
           {/* Right controls */}
           <div className="flex items-center gap-2 sm:gap-3">
-            {/* Storage indicator / Cloud Sync */}
+            {/* Storage indicator / Realtime Live Badge */}
             {storageMode === 'supabase' ? (
-              <button
-                type="button"
-                onClick={() => void syncFromCloud(false)}
-                disabled={syncing}
-                title="Sincronizar datos desde Supabase Cloud"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-bold text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-60 dark:text-emerald-400"
+              <span
+                title={
+                  realtimeConnected
+                    ? 'Conectado a Supabase Realtime — sincronización automática en vivo'
+                    : 'Conectando a Supabase Realtime...'
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-400"
               >
+                <span className="relative flex h-2 w-2">
+                  {realtimeConnected && (
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                  )}
+                  <span
+                    className={`relative inline-flex h-2 w-2 rounded-full ${
+                      realtimeConnected ? 'bg-emerald-500' : 'bg-amber-400'
+                    }`}
+                  />
+                </span>
                 <Database className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Supabase</span>
-                <RefreshCw className={`h-3 w-3 ${syncing ? 'animate-spin' : ''}`} />
-              </button>
+                <span className="hidden sm:inline">
+                  {realtimeConnected ? 'En vivo' : 'Conectando...'}
+                </span>
+              </span>
             ) : (
               <span
                 title="Modo Local Persistente (localStorage)"

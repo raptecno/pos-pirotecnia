@@ -387,3 +387,34 @@ CREATE POLICY "stock_movements_insert_staff" ON public.stock_movements FOR INSER
 
 CREATE POLICY "audit_logs_insert_staff" ON public.audit_logs FOR INSERT TO authenticated WITH CHECK (private.is_active_staff());
 CREATE POLICY "audit_logs_select_supervisor" ON public.audit_logs FOR SELECT TO authenticated USING (private.is_supervisor());
+
+-- ============================================================================
+-- 10. REALTIME (Sincronización automática en vivo entre PCs y tablets)
+-- ============================================================================
+DO $$
+DECLARE
+  t TEXT;
+  tables TEXT[] := ARRAY[
+    'profiles',
+    'products',
+    'combos',
+    'combo_items',
+    'cash_sessions',
+    'cash_movements',
+    'sales',
+    'stock_movements',
+    'audit_logs'
+  ];
+BEGIN
+  FOREACH t IN ARRAY tables LOOP
+    IF NOT EXISTS (
+      SELECT 1
+      FROM pg_publication_tables
+      WHERE pubname = 'supabase_realtime'
+        AND schemaname = 'public'
+        AND tablename = t
+    ) THEN
+      EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I', t);
+    END IF;
+  END LOOP;
+END $$;
