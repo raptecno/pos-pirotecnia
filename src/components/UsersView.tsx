@@ -11,16 +11,17 @@ export function UsersView() {
   const [username, setUsername] = useState('');
   const [fullName, setFullName] = useState('');
   const [role, setRole] = useState<Role>('cajero');
-  const [password, setPassword] = useState('1234');
+  const [password, setPassword] = useState('');
   const [supervisorPin, setSupervisorPin] = useState('1234');
   const [active, setActive] = useState(true);
+  const [saving, setSaving] = useState(false);
 
   const openCreate = () => {
     setEditing(null);
     setUsername('');
     setFullName('');
     setRole('cajero');
-    setPassword('1234');
+    setPassword('');
     setSupervisorPin('1234');
     setActive(true);
     setModalOpen(true);
@@ -31,15 +32,16 @@ export function UsersView() {
     setUsername(user.username);
     setFullName(user.fullName);
     setRole(user.role);
-    setPassword(user.password);
+    setPassword('');
     setSupervisorPin(user.supervisorPin ?? '1234');
     setActive(user.active);
     setModalOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = saveUser({
+    setSaving(true);
+    const res = await saveUser({
       id: editing?.id,
       username,
       fullName,
@@ -48,6 +50,7 @@ export function UsersView() {
       supervisorPin: role === 'supervisor' ? supervisorPin : undefined,
       active,
     });
+    setSaving(false);
     if (!res.ok) {
       notify('error', res.error ?? 'Error al guardar usuario');
       return;
@@ -212,12 +215,14 @@ export function UsersView() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="mb-1 block text-xs font-bold text-slate-500">
-                    Contraseña *
+                    {editing ? 'Nueva contraseña (opcional)' : 'Contraseña *'}
                   </label>
                   <input
-                    required
+                    required={!editing}
+                    type="password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
+                    placeholder={editing ? 'Dejar vacío para mantener' : '••••'}
                     className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-mono text-slate-900 outline-none focus:border-amber-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                   />
                 </div>
@@ -256,9 +261,10 @@ export function UsersView() {
                 </button>
                 <button
                   type="submit"
-                  className="rounded-xl bg-amber-500 px-5 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400"
+                  disabled={saving}
+                  className="rounded-xl bg-amber-500 px-5 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
                 >
-                  Guardar Usuario
+                  {saving ? 'Guardando...' : 'Guardar Usuario'}
                 </button>
               </div>
             </form>

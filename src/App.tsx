@@ -9,6 +9,7 @@ import {
   Moon,
   Package,
   Receipt,
+  RefreshCw,
   ShieldCheck,
   ShoppingCart,
   Sun,
@@ -49,10 +50,12 @@ export function App() {
   const {
     currentUser,
     loading,
+    syncing,
     storageMode,
     theme,
     toggleTheme,
     logout,
+    syncFromCloud,
     activeCashSession,
     lowStockProducts,
   } = useApp();
@@ -146,27 +149,28 @@ export function App() {
 
           {/* Right controls */}
           <div className="flex items-center gap-2 sm:gap-3">
-            {/* Storage indicator */}
-            <span
-              title={
-                storageMode === 'supabase'
-                  ? 'Conectado a Supabase PostgreSQL'
-                  : 'Modo Local Persistente (localStorage)'
-              }
-              className="hidden items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 lg:inline-flex dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300"
-            >
-              {storageMode === 'supabase' ? (
-                <>
-                  <Database className="h-3.5 w-3.5 text-emerald-500" />
-                  Supabase
-                </>
-              ) : (
-                <>
-                  <HardDrive className="h-3.5 w-3.5 text-amber-500" />
-                  Modo Local
-                </>
-              )}
-            </span>
+            {/* Storage indicator / Cloud Sync */}
+            {storageMode === 'supabase' ? (
+              <button
+                type="button"
+                onClick={() => void syncFromCloud(false)}
+                disabled={syncing}
+                title="Sincronizar datos desde Supabase Cloud"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-bold text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-60 dark:text-emerald-400"
+              >
+                <Database className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Supabase</span>
+                <RefreshCw className={`h-3 w-3 ${syncing ? 'animate-spin' : ''}`} />
+              </button>
+            ) : (
+              <span
+                title="Modo Local Persistente (localStorage)"
+                className="hidden items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 lg:inline-flex dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300"
+              >
+                <HardDrive className="h-3.5 w-3.5 text-amber-500" />
+                Modo Local
+              </span>
+            )}
 
             {/* Dark/Light Mode Toggle */}
             <button
@@ -208,7 +212,7 @@ export function App() {
 
             <button
               type="button"
-              onClick={logout}
+              onClick={() => void logout()}
               title="Cerrar sesión"
               className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
             >

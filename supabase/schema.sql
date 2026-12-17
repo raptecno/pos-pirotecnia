@@ -1,14 +1,12 @@
 -- ============================================================================
--- PiroPOS — Esquema PostgreSQL / Supabase
+-- PiroPOS — Esquema PostgreSQL / Supabase (Producción + RLS Hardened)
 -- Sistema POS y Control de Stock para Local de Fuegos Artificiales (Pirotecnia)
--- Ejecutar completo en el SQL Editor de Supabase
 -- ============================================================================
 
--- Extensiones útiles
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
 -- ============================================================================
--- 1. USUARIOS Y ROLES (Perfiles vinculados a auth.users o gestión interna)
+-- 1. USUARIOS Y ROLES (Vinculados a auth.users)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS public.profiles (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -16,8 +14,8 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   username TEXT UNIQUE NOT NULL,
   full_name TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('supervisor', 'cajero')),
-  password_hash TEXT, -- Solo para modo PIN/login simplificado si no se usa Supabase Auth
-  supervisor_pin TEXT, -- PIN numérico para autorización rápida de supervisores (ej. '1234')
+  password_hash TEXT,
+  supervisor_pin TEXT,
   active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -67,9 +65,10 @@ CREATE TABLE IF NOT EXISTS public.combo_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_combo_items_combo ON public.combo_items (combo_id);
+CREATE INDEX IF NOT EXISTS idx_combo_items_product ON public.combo_items (product_id);
 
 -- ============================================================================
--- 4. CAJA DIARIA (Turnos / Arqueos)
+-- 4. CAJA DIARIA
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS public.cash_sessions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -88,6 +87,8 @@ CREATE TABLE IF NOT EXISTS public.cash_sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_cash_sessions_status ON public.cash_sessions (status);
+CREATE INDEX IF NOT EXISTS idx_cash_sessions_opened_by ON public.cash_sessions (opened_by);
+CREATE INDEX IF NOT EXISTS idx_cash_sessions_closed_by ON public.cash_sessions (closed_by);
 
 CREATE TABLE IF NOT EXISTS public.cash_movements (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -102,6 +103,7 @@ CREATE TABLE IF NOT EXISTS public.cash_movements (
 );
 
 CREATE INDEX IF NOT EXISTS idx_cash_movements_session ON public.cash_movements (session_id);
+CREATE INDEX IF NOT EXISTS idx_cash_movements_user ON public.cash_movements (user_id);
 
 -- ============================================================================
 -- 5. VENTAS, ÍTEMS Y PAGOS DIVIDIDOS
@@ -130,6 +132,9 @@ CREATE TABLE IF NOT EXISTS public.sales (
 
 CREATE INDEX IF NOT EXISTS idx_sales_created_at ON public.sales (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sales_session ON public.sales (session_id);
+CREATE INDEX IF NOT EXISTS idx_sales_cashier ON public.sales (cashier_id);
+CREATE INDEX IF NOT EXISTS idx_sales_authorized_by ON public.sales (authorized_by_id);
+CREATE INDEX IF NOT EXISTS idx_sales_voided_by ON public.sales (voided_by_id);
 
 CREATE TABLE IF NOT EXISTS public.sale_items (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -144,10 +149,13 @@ CREATE TABLE IF NOT EXISTS public.sale_items (
   units_per_box INTEGER NOT NULL DEFAULT 1,
   total_base_units INTEGER NOT NULL CHECK (total_base_units >= 1),
   unit_price NUMERIC(12, 2) NOT NULL CHECK (unit_price >= 0),
-  subtotal NUMERIC(12, 2) NOT NULL CHECK (subtotal >= 0)
+  subtotal NUMERIC(12, 2) NOT NULL CHECK (subtotal >= 0),
+  combo_components_snapshot JSONB
 );
 
 CREATE INDEX IF NOT EXISTS idx_sale_items_sale ON public.sale_items (sale_id);
+CREATE INDEX IF NOT EXISTS idx_sale_items_product ON public.sale_items (product_id);
+CREATE INDEX IF NOT EXISTS idx_sale_items_combo ON public.sale_items (combo_id);
 
 CREATE TABLE IF NOT EXISTS public.sale_payments (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -179,6 +187,7 @@ CREATE TABLE IF NOT EXISTS public.stock_movements (
 
 CREATE INDEX IF NOT EXISTS idx_stock_movements_created ON public.stock_movements (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_stock_movements_product ON public.stock_movements (product_id);
+CREATE INDEX IF NOT EXISTS idx_stock_movements_user ON public.stock_movements (user_id);
 
 -- ============================================================================
 -- 7. LOG DE AUDITORÍA (audit_logs)
@@ -220,17 +229,22 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON public.audit_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON public.audit_logs (action);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_executed_by ON public.audit_logs (executed_by_id);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_authorized_by ON public.audit_logs (authorized_by_id);
 
 -- ============================================================================
--- 8. TRIGGERS DE UPDATED_AT
+-- 8. TRIGGERS Y HELPERS EN SCHEMA PRIVADO
 -- ============================================================================
 CREATE OR REPLACE FUNCTION public.handle_updated_at()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
 BEGIN
   NEW.updated_at = NOW();
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
 DROP TRIGGER IF EXISTS set_profiles_updated_at ON public.profiles;
 CREATE TRIGGER set_profiles_updated_at
@@ -247,8 +261,77 @@ CREATE TRIGGER set_combos_updated_at
   BEFORE UPDATE ON public.combos
   FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
 
+CREATE SCHEMA IF NOT EXISTS private;
+REVOKE ALL ON SCHEMA private FROM PUBLIC;
+GRANT USAGE ON SCHEMA private TO authenticated;
+
+CREATE OR REPLACE FUNCTION private.is_active_staff()
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = ''
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.profiles
+    WHERE auth_user_id = (SELECT auth.uid())
+      AND active = TRUE
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION private.is_supervisor()
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = ''
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.profiles
+    WHERE auth_user_id = (SELECT auth.uid())
+      AND role = 'supervisor'
+      AND active = TRUE
+  );
+$$;
+
+REVOKE ALL ON FUNCTION private.is_active_staff() FROM PUBLIC;
+REVOKE ALL ON FUNCTION private.is_supervisor() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION private.is_active_staff() TO authenticated;
+GRANT EXECUTE ON FUNCTION private.is_supervisor() TO authenticated;
+
+CREATE OR REPLACE FUNCTION private.enforce_product_update_permissions()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF (SELECT auth.uid()) IS NOT NULL AND NOT private.is_supervisor() THEN
+    IF NEW.code IS DISTINCT FROM OLD.code
+      OR NEW.name IS DISTINCT FROM OLD.name
+      OR NEW.category IS DISTINCT FROM OLD.category
+      OR NEW.unit_price IS DISTINCT FROM OLD.unit_price
+      OR NEW.box_price IS DISTINCT FROM OLD.box_price
+      OR NEW.units_per_box IS DISTINCT FROM OLD.units_per_box
+      OR NEW.min_stock_units IS DISTINCT FROM OLD.min_stock_units
+      OR NEW.active IS DISTINCT FROM OLD.active
+    THEN
+      RAISE EXCEPTION 'Solo un Supervisor puede modificar precios o datos de productos';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION private.enforce_product_update_permissions() FROM PUBLIC;
+
+DROP TRIGGER IF EXISTS check_product_update_permissions ON public.products;
+CREATE TRIGGER check_product_update_permissions
+  BEFORE UPDATE ON public.products
+  FOR EACH ROW EXECUTE FUNCTION private.enforce_product_update_permissions();
+
 -- ============================================================================
--- 9. ROW LEVEL SECURITY (RLS) Y POLÍTICAS POR ROL
+-- 9. ROW LEVEL SECURITY (RLS — Solo usuarios autenticados)
 -- ============================================================================
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.products ENABLE ROW LEVEL SECURITY;
@@ -262,95 +345,45 @@ ALTER TABLE public.sale_payments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stock_movements ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.audit_logs ENABLE ROW LEVEL SECURITY;
 
--- Función auxiliar para verificar si el usuario autenticado es supervisor
-CREATE OR REPLACE FUNCTION public.is_supervisor()
-RETURNS BOOLEAN AS $$
-  SELECT EXISTS (
-    SELECT 1 FROM public.profiles
-    WHERE auth_user_id = auth.uid()
-      AND role = 'supervisor'
-      AND active = TRUE
-  );
-$$ LANGUAGE sql SECURITY DEFINER STABLE;
+CREATE POLICY "profiles_select_staff" ON public.profiles FOR SELECT TO authenticated USING (private.is_active_staff());
+CREATE POLICY "profiles_insert_supervisor" ON public.profiles FOR INSERT TO authenticated WITH CHECK (private.is_supervisor());
+CREATE POLICY "profiles_update_supervisor" ON public.profiles FOR UPDATE TO authenticated USING (private.is_supervisor()) WITH CHECK (private.is_supervisor());
+CREATE POLICY "profiles_delete_supervisor" ON public.profiles FOR DELETE TO authenticated USING (private.is_supervisor());
 
--- Función auxiliar para verificar si el usuario está autenticado y activo
-CREATE OR REPLACE FUNCTION public.is_active_staff()
-RETURNS BOOLEAN AS $$
-  SELECT EXISTS (
-    SELECT 1 FROM public.profiles
-    WHERE auth_user_id = auth.uid()
-      AND active = TRUE
-  );
-$$ LANGUAGE sql SECURITY DEFINER STABLE;
+CREATE POLICY "products_select_staff" ON public.products FOR SELECT TO authenticated USING (private.is_active_staff());
+CREATE POLICY "products_insert_supervisor" ON public.products FOR INSERT TO authenticated WITH CHECK (private.is_supervisor());
+CREATE POLICY "products_update_staff" ON public.products FOR UPDATE TO authenticated USING (private.is_active_staff()) WITH CHECK (private.is_active_staff());
+CREATE POLICY "products_delete_supervisor" ON public.products FOR DELETE TO authenticated USING (private.is_supervisor());
 
--- PROFILES: lectura para staff autenticado, escritura solo supervisor
-CREATE POLICY "profiles_select_staff" ON public.profiles
-  FOR SELECT USING (auth.role() = 'authenticated' OR auth.role() = 'anon');
-CREATE POLICY "profiles_manage_supervisor" ON public.profiles
-  FOR ALL USING (public.is_supervisor());
+CREATE POLICY "combos_select_staff" ON public.combos FOR SELECT TO authenticated USING (private.is_active_staff());
+CREATE POLICY "combos_insert_supervisor" ON public.combos FOR INSERT TO authenticated WITH CHECK (private.is_supervisor());
+CREATE POLICY "combos_update_supervisor" ON public.combos FOR UPDATE TO authenticated USING (private.is_supervisor()) WITH CHECK (private.is_supervisor());
+CREATE POLICY "combos_delete_supervisor" ON public.combos FOR DELETE TO authenticated USING (private.is_supervisor());
 
--- PRODUCTS: lectura para todo el staff, creación/edición solo supervisor
-CREATE POLICY "products_select_staff" ON public.products
-  FOR SELECT USING (public.is_active_staff() OR auth.role() = 'anon');
-CREATE POLICY "products_insert_supervisor" ON public.products
-  FOR INSERT WITH CHECK (public.is_supervisor());
-CREATE POLICY "products_update_supervisor" ON public.products
-  FOR UPDATE USING (public.is_supervisor());
-CREATE POLICY "products_delete_supervisor" ON public.products
-  FOR DELETE USING (public.is_supervisor());
+CREATE POLICY "combo_items_select_staff" ON public.combo_items FOR SELECT TO authenticated USING (private.is_active_staff());
+CREATE POLICY "combo_items_insert_supervisor" ON public.combo_items FOR INSERT TO authenticated WITH CHECK (private.is_supervisor());
+CREATE POLICY "combo_items_update_supervisor" ON public.combo_items FOR UPDATE TO authenticated USING (private.is_supervisor()) WITH CHECK (private.is_supervisor());
+CREATE POLICY "combo_items_delete_supervisor" ON public.combo_items FOR DELETE TO authenticated USING (private.is_supervisor());
 
--- COMBOS & COMBO_ITEMS: lectura staff, escritura solo supervisor
-CREATE POLICY "combos_select_staff" ON public.combos
-  FOR SELECT USING (public.is_active_staff() OR auth.role() = 'anon');
-CREATE POLICY "combos_manage_supervisor" ON public.combos
-  FOR ALL USING (public.is_supervisor());
+CREATE POLICY "cash_sessions_select_staff" ON public.cash_sessions FOR SELECT TO authenticated USING (private.is_active_staff());
+CREATE POLICY "cash_sessions_insert_staff" ON public.cash_sessions FOR INSERT TO authenticated WITH CHECK (private.is_active_staff());
+CREATE POLICY "cash_sessions_update_staff" ON public.cash_sessions FOR UPDATE TO authenticated USING (private.is_active_staff()) WITH CHECK (private.is_active_staff());
 
-CREATE POLICY "combo_items_select_staff" ON public.combo_items
-  FOR SELECT USING (public.is_active_staff() OR auth.role() = 'anon');
-CREATE POLICY "combo_items_manage_supervisor" ON public.combo_items
-  FOR ALL USING (public.is_supervisor());
+CREATE POLICY "cash_movements_select_staff" ON public.cash_movements FOR SELECT TO authenticated USING (private.is_active_staff());
+CREATE POLICY "cash_movements_insert_staff" ON public.cash_movements FOR INSERT TO authenticated WITH CHECK (private.is_active_staff());
 
--- CASH SESSIONS & MOVEMENTS: staff activo puede leer, abrir, registrar movimientos y cerrar
-CREATE POLICY "cash_sessions_staff" ON public.cash_sessions
-  FOR ALL USING (public.is_active_staff());
-CREATE POLICY "cash_movements_staff" ON public.cash_movements
-  FOR ALL USING (public.is_active_staff());
+CREATE POLICY "sales_select_staff" ON public.sales FOR SELECT TO authenticated USING (private.is_active_staff());
+CREATE POLICY "sales_insert_staff" ON public.sales FOR INSERT TO authenticated WITH CHECK (private.is_active_staff());
+CREATE POLICY "sales_update_staff" ON public.sales FOR UPDATE TO authenticated USING (private.is_active_staff()) WITH CHECK (private.is_active_staff());
 
--- SALES, SALE_ITEMS, SALE_PAYMENTS: staff puede leer y crear; anular (update) solo supervisor
-CREATE POLICY "sales_select_staff" ON public.sales
-  FOR SELECT USING (public.is_active_staff());
-CREATE POLICY "sales_insert_staff" ON public.sales
-  FOR INSERT WITH CHECK (public.is_active_staff());
-CREATE POLICY "sales_update_supervisor" ON public.sales
-  FOR UPDATE USING (public.is_supervisor());
+CREATE POLICY "sale_items_select_staff" ON public.sale_items FOR SELECT TO authenticated USING (private.is_active_staff());
+CREATE POLICY "sale_items_insert_staff" ON public.sale_items FOR INSERT TO authenticated WITH CHECK (private.is_active_staff());
 
-CREATE POLICY "sale_items_select_staff" ON public.sale_items
-  FOR SELECT USING (public.is_active_staff());
-CREATE POLICY "sale_items_insert_staff" ON public.sale_items
-  FOR INSERT WITH CHECK (public.is_active_staff());
+CREATE POLICY "sale_payments_select_staff" ON public.sale_payments FOR SELECT TO authenticated USING (private.is_active_staff());
+CREATE POLICY "sale_payments_insert_staff" ON public.sale_payments FOR INSERT TO authenticated WITH CHECK (private.is_active_staff());
 
-CREATE POLICY "sale_payments_select_staff" ON public.sale_payments
-  FOR SELECT USING (public.is_active_staff());
-CREATE POLICY "sale_payments_insert_staff" ON public.sale_payments
-  FOR INSERT WITH CHECK (public.is_active_staff());
+CREATE POLICY "stock_movements_select_staff" ON public.stock_movements FOR SELECT TO authenticated USING (private.is_active_staff());
+CREATE POLICY "stock_movements_insert_staff" ON public.stock_movements FOR INSERT TO authenticated WITH CHECK (private.is_active_staff());
 
--- STOCK MOVEMENTS: staff puede leer y registrar salidas por venta; ajustes/reposición supervisor
-CREATE POLICY "stock_movements_select_staff" ON public.stock_movements
-  FOR SELECT USING (public.is_active_staff());
-CREATE POLICY "stock_movements_insert_staff" ON public.stock_movements
-  FOR INSERT WITH CHECK (public.is_active_staff());
-
--- AUDIT LOGS: inmutable (solo insert para staff y select para supervisor)
-CREATE POLICY "audit_logs_insert_staff" ON public.audit_logs
-  FOR INSERT WITH CHECK (public.is_active_staff());
-CREATE POLICY "audit_logs_select_supervisor" ON public.audit_logs
-  FOR SELECT USING (public.is_supervisor());
-
--- ============================================================================
--- 10. DATOS INICIALES DEMO (Opcional)
--- ============================================================================
-INSERT INTO public.profiles (username, full_name, role, supervisor_pin, active)
-VALUES
-  ('supervisor', 'Carlos Méndez (Supervisor)', 'supervisor', '1234', TRUE),
-  ('cajero', 'Lucía Gómez (Cajera)', 'cajero', NULL, TRUE)
-ON CONFLICT (username) DO NOTHING;
+CREATE POLICY "audit_logs_insert_staff" ON public.audit_logs FOR INSERT TO authenticated WITH CHECK (private.is_active_staff());
+CREATE POLICY "audit_logs_select_supervisor" ON public.audit_logs FOR SELECT TO authenticated USING (private.is_supervisor());

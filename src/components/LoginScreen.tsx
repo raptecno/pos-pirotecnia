@@ -15,10 +15,14 @@ export function LoginScreen() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = login(username, password);
+    setSubmitting(true);
+    setError(null);
+    const res = await login(username, password);
+    setSubmitting(false);
     if (!res.ok) {
       setError(res.error ?? 'Error al iniciar sesión');
     }
@@ -132,9 +136,10 @@ export function LoginScreen() {
 
             <button
               type="submit"
-              className="mt-2 w-full rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 py-3 text-sm font-bold text-slate-950 shadow-lg shadow-amber-500/20 transition hover:from-amber-400 hover:to-orange-400"
+              disabled={submitting}
+              className="mt-2 w-full rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 py-3 text-sm font-bold text-slate-950 shadow-lg shadow-amber-500/20 transition hover:from-amber-400 hover:to-orange-400 disabled:opacity-60"
             >
-              Ingresar al Sistema
+              {submitting ? 'Verificando...' : 'Ingresar al Sistema'}
             </button>
           </form>
         </div>

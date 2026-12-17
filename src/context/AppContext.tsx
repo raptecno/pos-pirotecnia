@@ -1,22 +1,37 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   buildSaleItemsFromCart,
   computeCartBaseUnitConsumption,
   computeSessionPaymentBreakdown,
   createAuditEntry,
+  createEmptyDatabase,
   getStorageMode,
   loadDatabase,
   resetLocalDatabase,
+  restoreSupabaseSession,
   saveLocalDatabase,
+  signInSupabase,
+  signOutSupabase,
   syncAuditLogToSupabase,
   syncCashMovementToSupabase,
   syncCashSessionToSupabase,
   syncComboToSupabase,
+  syncProductStockOnlyToSupabase,
   syncProductToSupabase,
-  syncSaleToSupabase,
+  syncSaleCreateToSupabase,
+  syncSaleVoidToSupabase,
   syncStockMovementsToSupabase,
-  syncUserToSupabase,
+  upsertStaffUserSupabase,
   validateCartStock,
+  verifySupervisorPinSupabase,
   type NewSalePaymentInput,
 } from '../services/dataService';
 import type {
@@ -51,6 +66,7 @@ export interface SupervisorAuthRequest {
 interface AppContextValue {
   db: AppDatabase;
   loading: boolean;
+  syncing: boolean;
   storageMode: 'local' | 'supabase';
   theme: 'dark' | 'light';
   toggleTheme: () => void;
@@ -60,15 +76,16 @@ interface AppContextValue {
   toasts: ToastMessage[];
   dismissToast: (id: string) => void;
   notify: (type: ToastMessage['type'], text: string) => void;
+  syncFromCloud: (silent?: boolean) => Promise<void>;
 
   // Auth
-  login: (username: string, password: string) => { ok: boolean; error?: string };
-  logout: () => void;
+  login: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  logout: () => Promise<void>;
 
   // Supervisor PIN Modal
   pendingAuthRequest: SupervisorAuthRequest | null;
   requestSupervisorAuth: (title: string, description: string) => Promise<UserProfile | null>;
-  submitSupervisorPin: (pinOrPassword: string) => { ok: boolean; error?: string };
+  submitSupervisorPin: (pinOrPassword: string) => Promise<{ ok: boolean; error?: string }>;
   cancelSupervisorAuth: () => void;
 
   // Audit helper
@@ -144,9 +161,9 @@ interface AppContextValue {
     password: string;
     supervisorPin?: string;
     active: boolean;
-  }) => { ok: boolean; error?: string };
+  }) => Promise<{ ok: boolean; error?: string }>;
 
-  // Demo reset
+  // Demo reset (only local mode)
   resetDemoData: () => void;
 }
 
@@ -156,19 +173,13 @@ const THEME_STORAGE_KEY = 'piropos_theme';
 const USER_STORAGE_KEY = 'piropos_active_user_id';
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [db, setDb] = useState<AppDatabase>(() => ({
-    users: [],
-    products: [],
-    combos: [],
-    sales: [],
-    cashSessions: [],
-    cashMovements: [],
-    stockMovements: [],
-    auditLogs: [],
-    ticketSequence: 1,
-  }));
+  const storageMode = getStorageMode();
+
+  const [db, setDb] = useState<AppDatabase>(() => createEmptyDatabase());
   const [loading, setLoading] = useState(true);
-  const [currentUserId, setCurrentUserId] = useState<string | null>(() =>
+  const [syncing, setSyncing] = useState(false);
+  const [authUserProfile, setAuthUserProfile] = useState<UserProfile | null>(null);
+  const [localUserId, setLocalUserId] = useState<string | null>(() =>
     sessionStorage.getItem(USER_STORAGE_KEY)
   );
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -177,48 +188,103 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   });
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // Supervisor PIN Promise Ref
   const [pendingAuthRequest, setPendingAuthRequest] = useState<SupervisorAuthRequest | null>(null);
   const authResolverRef = useRef<((supervisor: UserProfile | null) => void) | null>(null);
 
-  const storageMode = getStorageMode();
-
-  // Sync dark/light class on <html>
   useEffect(() => {
     const root = document.documentElement;
-    if (theme === 'dark') {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
+    if (theme === 'dark') root.classList.add('dark');
+    else root.classList.remove('dark');
     localStorage.setItem(THEME_STORAGE_KEY, theme);
   }, [theme]);
-
-  // Load database on mount
-  useEffect(() => {
-    let active = true;
-    loadDatabase().then((loaded) => {
-      if (!active) return;
-      setDb(loaded);
-      setLoading(false);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const persistDb = useCallback((next: AppDatabase) => {
-    setDb(next);
-    saveLocalDatabase(next);
-  }, []);
 
   const notify = useCallback((type: ToastMessage['type'], text: string) => {
     const id = generateId('toast');
     setToasts((prev) => [...prev, { id, type, text }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4000);
+    }, 4500);
   }, []);
+
+  const reportSyncError = useCallback(
+    (context: string, errMsg: string | null) => {
+      if (errMsg) {
+        console.error(`[Supabase Sync] ${context}:`, errMsg);
+        notify('error', `Error guardando en Supabase (${context}): ${errMsg}`);
+      }
+    },
+    [notify]
+  );
+
+  // Initial load: restore Supabase session or load localStorage
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        if (storageMode === 'supabase') {
+          const restored = await restoreSupabaseSession();
+          if (!active) return;
+          setAuthUserProfile(restored);
+          if (restored) {
+            const loaded = await loadDatabase();
+            if (active) setDb(loaded);
+          }
+        } else {
+          const loaded = await loadDatabase();
+          if (active) setDb(loaded);
+        }
+      } catch (err) {
+        console.error('Error inicializando PiroPOS:', err);
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [storageMode]);
+
+  const syncFromCloud = useCallback(
+    async (silent = false) => {
+      if (storageMode !== 'supabase') return;
+      setSyncing(true);
+      try {
+        const loaded = await loadDatabase();
+        setDb(loaded);
+        if (!silent) notify('info', 'Datos sincronizados con Supabase Cloud.');
+      } catch (err) {
+        if (!silent) {
+          notify(
+            'error',
+            err instanceof Error ? err.message : 'Error sincronizando con Supabase.'
+          );
+        }
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [storageMode, notify]
+  );
+
+  // Auto-sync when returning to the browser tab in Supabase mode
+  useEffect(() => {
+    if (storageMode !== 'supabase' || !authUserProfile) return;
+    const onFocus = () => {
+      void syncFromCloud(true);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [storageMode, authUserProfile, syncFromCloud]);
+
+  const persistDb = useCallback(
+    (next: AppDatabase) => {
+      setDb(next);
+      if (storageMode === 'local') {
+        saveLocalDatabase(next);
+      }
+    },
+    [storageMode]
+  );
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -228,10 +294,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
-  const currentUser = useMemo(
-    () => db.users.find((u) => u.id === currentUserId && u.active) ?? null,
-    [db.users, currentUserId]
-  );
+  const currentUser = useMemo(() => {
+    if (storageMode === 'supabase') {
+      if (!authUserProfile) return null;
+      return db.users.find((u) => u.id === authUserProfile.id) ?? authUserProfile;
+    }
+    return db.users.find((u) => u.id === localUserId && u.active) ?? null;
+  }, [storageMode, authUserProfile, db.users, localUserId]);
 
   const activeCashSession = useMemo(
     () => db.cashSessions.find((s) => s.status === 'open') ?? null,
@@ -245,18 +314,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Auth
   const login = useCallback(
-    (username: string, password: string) => {
+    async (username: string, password: string): Promise<{ ok: boolean; error?: string }> => {
+      if (storageMode === 'supabase') {
+        const res = await signInSupabase(username, password);
+        if (!res.ok || !res.user) {
+          return { ok: false, error: res.error ?? 'Usuario o contraseña incorrectos.' };
+        }
+        setAuthUserProfile(res.user);
+        try {
+          const loaded = await loadDatabase();
+          const log = createAuditEntry({
+            action: 'login',
+            executedBy: res.user,
+            entityType: 'user',
+            entityId: res.user.id,
+            details: `Inicio de sesión como ${res.user.role.toUpperCase()} (${res.user.username}).`,
+          });
+          setDb({ ...loaded, auditLogs: [log, ...loaded.auditLogs] });
+          void syncAuditLogToSupabase(log);
+        } catch (err) {
+          notify(
+            'error',
+            err instanceof Error ? err.message : 'Error cargando datos desde Supabase.'
+          );
+        }
+        notify('success', `Bienvenido/a, ${res.user.fullName}`);
+        return { ok: true };
+      }
+
+      // Local mode login
       const normalized = username.trim().toLowerCase();
       const user = db.users.find(
         (u) => u.username.toLowerCase() === normalized && u.password === password
       );
-      if (!user) {
-        return { ok: false, error: 'Usuario o contraseña incorrectos.' };
-      }
-      if (!user.active) {
-        return { ok: false, error: 'Esta cuenta de usuario se encuentra inactiva.' };
-      }
-      setCurrentUserId(user.id);
+      if (!user) return { ok: false, error: 'Usuario o contraseña incorrectos.' };
+      if (!user.active) return { ok: false, error: 'Esta cuenta de usuario se encuentra inactiva.' };
+
+      setLocalUserId(user.id);
       sessionStorage.setItem(USER_STORAGE_KEY, user.id);
 
       const log = createAuditEntry({
@@ -266,20 +360,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         entityId: user.id,
         details: `Inicio de sesión como ${user.role.toUpperCase()} (${user.username}).`,
       });
-      const next: AppDatabase = { ...db, auditLogs: [log, ...db.auditLogs] };
-      persistDb(next);
-      void syncAuditLogToSupabase(log);
+      persistDb({ ...db, auditLogs: [log, ...db.auditLogs] });
       notify('success', `Bienvenido/a, ${user.fullName}`);
       return { ok: true };
     },
-    [db, persistDb, notify]
+    [storageMode, db, persistDb, notify]
   );
 
-  const logout = useCallback(() => {
-    setCurrentUserId(null);
-    sessionStorage.removeItem(USER_STORAGE_KEY);
+  const logout = useCallback(async () => {
+    if (storageMode === 'supabase') {
+      await signOutSupabase();
+      setAuthUserProfile(null);
+      setDb(createEmptyDatabase());
+    } else {
+      setLocalUserId(null);
+      sessionStorage.removeItem(USER_STORAGE_KEY);
+    }
     notify('info', 'Sesión cerrada correctamente.');
-  }, [notify]);
+  }, [storageMode, notify]);
 
   // Supervisor PIN Modal
   const requestSupervisorAuth = useCallback(
@@ -293,8 +391,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const submitSupervisorPin = useCallback(
-    (pinOrPassword: string) => {
+    async (pinOrPassword: string): Promise<{ ok: boolean; error?: string }> => {
       const value = pinOrPassword.trim();
+      if (!value) return { ok: false, error: 'Ingresá el PIN de Supervisor.' };
+
+      if (storageMode === 'supabase') {
+        const res = await verifySupervisorPinSupabase(value);
+        if (!res.ok || !res.supervisor) {
+          return { ok: false, error: res.error ?? 'PIN de Supervisor inválido.' };
+        }
+        const resolver = authResolverRef.current;
+        authResolverRef.current = null;
+        setPendingAuthRequest(null);
+        resolver?.(res.supervisor);
+        return { ok: true };
+      }
+
       const supervisor = db.users.find(
         (u) =>
           u.role === 'supervisor' &&
@@ -312,7 +424,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       resolver?.(supervisor);
       return { ok: true };
     },
-    [db.users]
+    [storageMode, db.users]
   );
 
   const cancelSupervisorAuth = useCallback(() => {
@@ -339,11 +451,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         entityId: params.entityId,
         details: params.details,
       });
-      const next: AppDatabase = { ...db, auditLogs: [log, ...db.auditLogs] };
-      persistDb(next);
-      void syncAuditLogToSupabase(log);
+      persistDb({ ...db, auditLogs: [log, ...db.auditLogs] });
+      void syncAuditLogToSupabase(log).then((e) => reportSyncError('auditoría', e));
     },
-    [currentUser, db, persistDb]
+    [currentUser, db, persistDb, reportSyncError]
   );
 
   // Complete Sale
@@ -382,7 +493,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const ticketNumber = `T-${String(db.ticketSequence).padStart(4, '0')}`;
       const now = new Date().toISOString();
 
-      // Adjust cash overpayment change so recorded sale payments match exact total
       const adjustedPayments = params.payments.map((p) => ({
         id: generateId('sp'),
         method: p.method,
@@ -416,7 +526,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         createdAt: now,
       };
 
-      // Deduct base units from inventory & record stock movements
       const consumption = computeCartBaseUnitConsumption(params.cart, db.combos);
       const newMovements: StockMovement[] = [];
       const updatedProducts = db.products.map((product) => {
@@ -447,12 +556,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         .join(' + ');
 
       const extraNotes: string[] = [];
-      if (params.discountAmount > 0) {
-        extraNotes.push(`Descuento: -${formatCurrency(params.discountAmount)}`);
-      }
-      if (params.surchargeAmount > 0) {
-        extraNotes.push(`Recargo: +${formatCurrency(params.surchargeAmount)}`);
-      }
+      if (params.discountAmount > 0) extraNotes.push(`Descuento: -${formatCurrency(params.discountAmount)}`);
+      if (params.surchargeAmount > 0) extraNotes.push(`Recargo: +${formatCurrency(params.surchargeAmount)}`);
 
       const auditLog = createAuditEntry({
         action: 'sale_created',
@@ -476,20 +581,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       persistDb(nextDb);
 
-      // Sync to Supabase if configured
-      void syncSaleToSupabase(newSale);
-      void syncStockMovementsToSupabase(newMovements);
-      void syncAuditLogToSupabase(auditLog);
-      updatedProducts
-        .filter((p) => consumption.has(p.id))
-        .forEach((p) => {
-          void syncProductToSupabase(p);
-        });
+      void (async () => {
+        reportSyncError('venta', await syncSaleCreateToSupabase(newSale));
+        reportSyncError('movimientos de stock', await syncStockMovementsToSupabase(newMovements));
+        reportSyncError('auditoría', await syncAuditLogToSupabase(auditLog));
+        for (const p of updatedProducts.filter((prod) => consumption.has(prod.id))) {
+          reportSyncError(
+            `stock ${p.code}`,
+            await syncProductStockOnlyToSupabase(p.id, p.stockUnits)
+          );
+        }
+      })();
 
       notify('success', `Venta ${ticketNumber} registrada (${formatCurrency(total)})`);
       return { ok: true, sale: newSale };
     },
-    [currentUser, activeCashSession, db, persistDb, notify]
+    [currentUser, activeCashSession, db, persistDb, notify, reportSyncError]
   );
 
   // Void completed sale
@@ -504,7 +611,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       const now = new Date().toISOString();
 
-      // Calculate base units to return to stock
       const returnMap = new Map<string, number>();
       for (const item of sale.items) {
         if (item.itemType === 'product' && item.productId) {
@@ -578,19 +684,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
 
       persistDb(nextDb);
-      void syncSaleToSupabase(updatedSale);
-      void syncStockMovementsToSupabase(returnMovements);
-      void syncAuditLogToSupabase(auditLog);
-      updatedProducts
-        .filter((p) => returnMap.has(p.id))
-        .forEach((p) => {
-          void syncProductToSupabase(p);
-        });
+
+      void (async () => {
+        reportSyncError('anulación', await syncSaleVoidToSupabase(updatedSale));
+        reportSyncError('devolución stock', await syncStockMovementsToSupabase(returnMovements));
+        reportSyncError('auditoría', await syncAuditLogToSupabase(auditLog));
+        for (const p of updatedProducts.filter((prod) => returnMap.has(prod.id))) {
+          reportSyncError(
+            `stock ${p.code}`,
+            await syncProductStockOnlyToSupabase(p.id, p.stockUnits)
+          );
+        }
+      })();
 
       notify('warning', `Venta ${sale.ticketNumber} anulada y stock restaurado.`);
       return { ok: true };
     },
-    [currentUser, db, persistDb, notify]
+    [currentUser, db, persistDb, notify, reportSyncError]
   );
 
   // Save Product (Supervisor only)
@@ -625,6 +735,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       let saved: Product;
       let nextProducts: Product[];
       let newStockMovements = [...db.stockMovements];
+      let initialMovement: StockMovement | null = null;
 
       if (isEdit) {
         const existing = db.products.find((p) => p.id === data.id);
@@ -659,7 +770,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         };
         nextProducts = [...db.products, saved];
         if (saved.stockUnits > 0) {
-          const mov: StockMovement = {
+          initialMovement = {
             id: generateId('stm'),
             productId: saved.id,
             productCode: saved.code,
@@ -673,8 +784,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             userName: currentUser.fullName,
             createdAt: now,
           };
-          newStockMovements = [mov, ...newStockMovements];
-          void syncStockMovementsToSupabase([mov]);
+          newStockMovements = [initialMovement, ...newStockMovements];
         }
       }
 
@@ -696,12 +806,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
 
       persistDb(nextDb);
-      void syncProductToSupabase(saved);
-      void syncAuditLogToSupabase(auditLog);
+
+      void (async () => {
+        reportSyncError('producto', await syncProductToSupabase(saved));
+        if (initialMovement) {
+          reportSyncError('stock inicial', await syncStockMovementsToSupabase([initialMovement]));
+        }
+        reportSyncError('auditoría', await syncAuditLogToSupabase(auditLog));
+      })();
+
       notify('success', isEdit ? `Producto ${saved.code} actualizado.` : `Producto ${saved.code} creado.`);
       return { ok: true };
     },
-    [currentUser, db, persistDb, notify]
+    [currentUser, db, persistDb, notify, reportSyncError]
   );
 
   // Restock / Manual Stock Adjustment (Supervisor only)
@@ -758,21 +875,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         details: `${params.type === 'restock' ? 'Reposición' : 'Ajuste manual'} de ${sign} u. en ${product.code} (${previousStock} → ${newStock} u.). Motivo: ${params.reason.trim()}.`,
       });
 
-      const nextDb: AppDatabase = {
+      persistDb({
         ...db,
         products: db.products.map((p) => (p.id === product.id ? updatedProduct : p)),
         stockMovements: [movement, ...db.stockMovements],
         auditLogs: [auditLog, ...db.auditLogs],
-      };
+      });
 
-      persistDb(nextDb);
-      void syncProductToSupabase(updatedProduct);
-      void syncStockMovementsToSupabase([movement]);
-      void syncAuditLogToSupabase(auditLog);
+      void (async () => {
+        reportSyncError('stock', await syncProductStockOnlyToSupabase(product.id, newStock));
+        reportSyncError('movimiento stock', await syncStockMovementsToSupabase([movement]));
+        reportSyncError('auditoría', await syncAuditLogToSupabase(auditLog));
+      })();
+
       notify('success', `Stock de ${product.code} actualizado: ${newStock} unidades.`);
       return { ok: true };
     },
-    [currentUser, db, persistDb, notify]
+    [currentUser, db, persistDb, notify, reportSyncError]
   );
 
   // Save Combo (Supervisor only)
@@ -841,19 +960,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         details: `${isEdit ? 'Combo actualizado' : 'Combo creado'}: ${saved.code} (${saved.name}) a ${formatCurrency(saved.promoPrice)} con ${saved.items.length} componentes.`,
       });
 
-      const nextDb: AppDatabase = {
+      persistDb({
         ...db,
         combos: nextCombos,
         auditLogs: [auditLog, ...db.auditLogs],
-      };
+      });
 
-      persistDb(nextDb);
-      void syncComboToSupabase(saved);
-      void syncAuditLogToSupabase(auditLog);
+      void (async () => {
+        reportSyncError('combo', await syncComboToSupabase(saved));
+        reportSyncError('auditoría', await syncAuditLogToSupabase(auditLog));
+      })();
+
       notify('success', isEdit ? `Combo ${saved.code} actualizado.` : `Combo ${saved.code} creado.`);
       return { ok: true };
     },
-    [currentUser, db, persistDb, notify]
+    [currentUser, db, persistDb, notify, reportSyncError]
   );
 
   // Cash Register
@@ -881,19 +1002,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         details: `Apertura de caja con fondo inicial en efectivo de ${formatCurrency(openingCash)}.`,
       });
 
-      const nextDb: AppDatabase = {
+      persistDb({
         ...db,
         cashSessions: [newSession, ...db.cashSessions],
         auditLogs: [auditLog, ...db.auditLogs],
-      };
+      });
 
-      persistDb(nextDb);
-      void syncCashSessionToSupabase(newSession);
-      void syncAuditLogToSupabase(auditLog);
+      void (async () => {
+        reportSyncError('apertura caja', await syncCashSessionToSupabase(newSession));
+        reportSyncError('auditoría', await syncAuditLogToSupabase(auditLog));
+      })();
+
       notify('success', `Caja abierta con ${formatCurrency(openingCash)}.`);
       return { ok: true };
     },
-    [currentUser, activeCashSession, db, persistDb, notify]
+    [currentUser, activeCashSession, db, persistDb, notify, reportSyncError]
   );
 
   const addCashMovement = useCallback(
@@ -929,19 +1052,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         details: `${label} en ${getPaymentMethodLabel(params.paymentMethod)} por ${formatCurrency(params.amount)}. Motivo: ${params.reason.trim()}.`,
       });
 
-      const nextDb: AppDatabase = {
+      persistDb({
         ...db,
         cashMovements: [movement, ...db.cashMovements],
         auditLogs: [auditLog, ...db.auditLogs],
-      };
+      });
 
-      persistDb(nextDb);
-      void syncCashMovementToSupabase(movement);
-      void syncAuditLogToSupabase(auditLog);
+      void (async () => {
+        reportSyncError('movimiento caja', await syncCashMovementToSupabase(movement));
+        reportSyncError('auditoría', await syncAuditLogToSupabase(auditLog));
+      })();
+
       notify('success', `${label} de ${formatCurrency(params.amount)} registrado.`);
       return { ok: true };
     },
-    [currentUser, activeCashSession, db, persistDb, notify]
+    [currentUser, activeCashSession, db, persistDb, notify, reportSyncError]
   );
 
   const closeCashSession = useCallback(
@@ -984,24 +1109,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         details: `Cierre de caja. Esperado efectivo: ${formatCurrency(summary.expectedCash)} | Contado: ${formatCurrency(countedCash)} (${diffText}). Total vendido en turno: ${formatCurrency(summary.salesTotal)}.`,
       });
 
-      const nextDb: AppDatabase = {
+      persistDb({
         ...db,
         cashSessions: db.cashSessions.map((s) => (s.id === closedSession.id ? closedSession : s)),
         auditLogs: [auditLog, ...db.auditLogs],
-      };
+      });
 
-      persistDb(nextDb);
-      void syncCashSessionToSupabase(closedSession);
-      void syncAuditLogToSupabase(auditLog);
+      void (async () => {
+        reportSyncError('cierre caja', await syncCashSessionToSupabase(closedSession));
+        reportSyncError('auditoría', await syncAuditLogToSupabase(auditLog));
+      })();
+
       notify('info', `Caja cerrada. Arqueo: ${diffText}.`);
       return { ok: true };
     },
-    [currentUser, activeCashSession, db, persistDb, notify]
+    [currentUser, activeCashSession, db, persistDb, notify, reportSyncError]
   );
 
   // Users (Supervisor only)
   const saveUser = useCallback(
-    (data: {
+    async (data: {
       id?: string;
       username: string;
       fullName: string;
@@ -1009,7 +1136,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       password: string;
       supervisorPin?: string;
       active: boolean;
-    }) => {
+    }): Promise<{ ok: boolean; error?: string }> => {
       if (!currentUser || currentUser.role !== 'supervisor') {
         return { ok: false, error: 'Solo un Supervisor puede gestionar usuarios.' };
       }
@@ -1019,6 +1146,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (dup) return { ok: false, error: `El nombre de usuario "${username}" ya existe.` };
 
       const isEdit = Boolean(data.id);
+
+      if (storageMode === 'supabase') {
+        const res = await upsertStaffUserSupabase({
+          id: data.id,
+          username,
+          fullName: data.fullName.trim(),
+          role: data.role,
+          password: data.password,
+          supervisorPin: data.role === 'supervisor' ? data.supervisorPin || '1234' : undefined,
+          active: data.active,
+        });
+        if (!res.ok || !res.user) {
+          return { ok: false, error: res.error ?? 'Error al guardar usuario en Supabase.' };
+        }
+        const saved = res.user;
+        const nextUsers = isEdit
+          ? db.users.map((u) => (u.id === saved.id ? saved : u))
+          : [...db.users, saved];
+
+        const auditLog = createAuditEntry({
+          action: isEdit ? 'user_updated' : 'user_created',
+          executedBy: currentUser,
+          entityType: 'user',
+          entityId: saved.username,
+          details: `${isEdit ? 'Usuario actualizado' : 'Usuario creado'}: ${saved.fullName} (@${saved.username}, rol ${saved.role}, ${saved.active ? 'activo' : 'inactivo'}).`,
+        });
+
+        setDb({
+          ...db,
+          users: nextUsers,
+          auditLogs: [auditLog, ...db.auditLogs],
+        });
+        void syncAuditLogToSupabase(auditLog);
+        notify('success', isEdit ? `Usuario ${saved.fullName} actualizado.` : `Usuario ${saved.fullName} creado.`);
+        return { ok: true };
+      }
+
+      // Local mode
       let saved: UserProfile;
       let nextUsers: UserProfile[];
 
@@ -1031,7 +1196,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           fullName: data.fullName.trim(),
           role: data.role,
           password: data.password || existing.password,
-          supervisorPin: data.role === 'supervisor' ? data.supervisorPin || existing.supervisorPin || '1234' : undefined,
+          supervisorPin:
+            data.role === 'supervisor'
+              ? data.supervisorPin || existing.supervisorPin || '1234'
+              : undefined,
           active: data.active,
         };
         nextUsers = db.users.map((u) => (u.id === saved.id ? saved : u));
@@ -1057,30 +1225,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         details: `${isEdit ? 'Usuario actualizado' : 'Usuario creado'}: ${saved.fullName} (@${saved.username}, rol ${saved.role}, ${saved.active ? 'activo' : 'inactivo'}).`,
       });
 
-      const nextDb: AppDatabase = {
+      persistDb({
         ...db,
         users: nextUsers,
         auditLogs: [auditLog, ...db.auditLogs],
-      };
-
-      persistDb(nextDb);
-      void syncUserToSupabase(saved);
-      void syncAuditLogToSupabase(auditLog);
+      });
       notify('success', isEdit ? `Usuario ${saved.fullName} actualizado.` : `Usuario ${saved.fullName} creado.`);
       return { ok: true };
     },
-    [currentUser, db, persistDb, notify]
+    [storageMode, currentUser, db, persistDb, notify]
   );
 
   const resetDemoData = useCallback(() => {
+    if (storageMode === 'supabase') return;
     const fresh = resetLocalDatabase();
     setDb(fresh);
     notify('info', 'Datos demo restaurados a su estado inicial.');
-  }, [notify]);
+  }, [storageMode, notify]);
 
   const value: AppContextValue = {
     db,
     loading,
+    syncing,
     storageMode,
     theme,
     toggleTheme,
@@ -1090,6 +1256,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     toasts,
     dismissToast,
     notify,
+    syncFromCloud,
     login,
     logout,
     pendingAuthRequest,

@@ -6,21 +6,26 @@ export function SupervisorPinModal() {
   const { pendingAuthRequest, submitSupervisorPin, cancelSupervisorAuth } = useApp();
   const [pin, setPin] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (pendingAuthRequest) {
       setPin('');
       setError(null);
+      setChecking(false);
       window.setTimeout(() => inputRef.current?.focus(), 60);
     }
   }, [pendingAuthRequest]);
 
   if (!pendingAuthRequest) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = submitSupervisorPin(pin);
+    setChecking(true);
+    setError(null);
+    const res = await submitSupervisorPin(pin);
+    setChecking(false);
     if (!res.ok) {
       setError(res.error ?? 'PIN inválido');
     }
@@ -93,9 +98,10 @@ export function SupervisorPinModal() {
             </button>
             <button
               type="submit"
-              className="rounded-xl bg-amber-500 px-5 py-2 text-sm font-bold text-slate-950 shadow-lg shadow-amber-500/20 transition hover:bg-amber-400"
+              disabled={checking}
+              className="rounded-xl bg-amber-500 px-5 py-2 text-sm font-bold text-slate-950 shadow-lg shadow-amber-500/20 transition hover:bg-amber-400 disabled:opacity-60"
             >
-              Autorizar Operación
+              {checking ? 'Validando...' : 'Autorizar Operación'}
             </button>
           </div>
         </form>
